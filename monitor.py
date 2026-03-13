@@ -27,17 +27,23 @@ MODEL_PATH = os.getenv("MODEL_PATH", "./model.joblib")
 ALERT_THRESHOLD = float(os.getenv("ALERT_THRESHOLD", "0.80"))
 STATE_FILE = os.getenv("STATE_FILE", "./runtime_state.json")
 
+# Valeurs par défaut pour les features non exposées par OctoPrint standard
+DEFAULT_EXTRUSION_RATE = float(os.getenv("DEFAULT_EXTRUSION_RATE", "100.0"))
+DEFAULT_PRINT_SPEED = float(os.getenv("DEFAULT_PRINT_SPEED", "100.0"))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 logger = logging.getLogger("prusa-monitor")
 
+
 # =========================
 # HELPERS
 # =========================
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
 
 def safe_get(d, path, default=None):
     cur = d
@@ -46,6 +52,7 @@ def safe_get(d, path, default=None):
             return default
         cur = cur[key]
     return cur
+
 
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
@@ -56,12 +63,14 @@ def load_state() -> dict:
             logger.warning("Impossible de lire STATE_FILE, nouvel état créé.")
     return {}
 
+
 def save_state(state: dict) -> None:
     directory = os.path.dirname(STATE_FILE)
     if directory:
         os.makedirs(directory, exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+
 
 # =========================
 # OCTOPRINT CLIENT
@@ -75,7 +84,7 @@ class OctoPrintClient:
     def get_printer(self) -> Optional[dict]:
         r = self.session.get(f"{self.base_url}/api/printer", timeout=10)
 
-        # OctoPrint renvoie souvent 409 si imprimante non connectée / éteinte
+        # 409 = imprimante déconnectée / éteinte / non prête
         if r.status_code == 409:
             return None
 
@@ -90,6 +99,7 @@ class OctoPrintClient:
 
         r.raise_for_status()
         return r.json()
+
 
 # =========================
 # SUPABASE REST CLIENT
@@ -120,10 +130,19 @@ class SupabaseClient:
         r.raise_for_status()
         return r.json() if r.text.strip() else []
 
+
 # =========================
 # IA
 # =========================
 class InferenceEngine:
+    MODEL_FEATURES = [
+        "nozzle_temp",
+        "bed_temp",
+        "extrusion_rate",
+        "print_speed",
+        "print_time",
+    ]
+
     def __init__(self, model_path: str):
         self.model = None
         if os.path.exists(model_path):
@@ -136,57 +155,42 @@ class InferenceEngine:
         if self.model is None:
             return 0.0, "model_unavailable"
 
-        X = pd.DataFrame([features])
+        X = pd.DataFrame(
+            [[features[col] for col in self.MODEL_FEATURES]],
+            columns=self.MODEL_FEATURES
+        )
 
         if hasattr(self.model, "predict_proba"):
             risk_score = float(self.model.predict_proba(X)[0][1])
         else:
-            risk_score = float(self.model.predict(X)[0])
+            raw_pred = self.model.predict(X)[0]
+            risk_score = float(raw_pred)
 
         label = "anomaly_risk" if risk_score >= ALERT_THRESHOLD else "normal"
         return risk_score, label
 
+
 # =========================
 # FEATURE ENGINEERING
 # =========================
-def build_features(printer: dict, job: dict, prev: Optional[dict]) -> dict:
-    hotend_temp = float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0)
-    hotend_target = float(safe_get(printer, ["temperature", "tool0", "target"], 0.0) or 0.0)
+def build_ai_features(printer: dict, job: dict) -> dict:
+    nozzle_temp = float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0)
     bed_temp = float(safe_get(printer, ["temperature", "bed", "actual"], 0.0) or 0.0)
-    bed_target = float(safe_get(printer, ["temperature", "bed", "target"], 0.0) or 0.0)
-
-    progress = float(safe_get(job, ["progress", "completion"], 0.0) or 0.0)
     print_time = float(safe_get(job, ["progress", "printTime"], 0.0) or 0.0)
-    time_left = float(safe_get(job, ["progress", "printTimeLeft"], 0.0) or 0.0)
 
-    flags = safe_get(printer, ["state", "flags"], {}) or {}
-    printing = int(bool(flags.get("printing", False)))
-    paused = int(bool(flags.get("paused", False)))
-    operational = int(bool(flags.get("operational", False)))
-    error_flag = int(bool(flags.get("error", False)))
-
-    prev_hotend = hotend_temp if not prev else float(prev.get("hotend_temp", hotend_temp))
-    prev_bed = bed_temp if not prev else float(prev.get("bed_temp", bed_temp))
-    prev_progress = progress if not prev else float(prev.get("progress", progress))
+    # OctoPrint standard n'expose pas toujours ces données.
+    # On utilise des valeurs par défaut configurables dans le .env.
+    extrusion_rate = float(safe_get(job, ["extrusion_rate"], DEFAULT_EXTRUSION_RATE) or DEFAULT_EXTRUSION_RATE)
+    print_speed = float(safe_get(job, ["print_speed"], DEFAULT_PRINT_SPEED) or DEFAULT_PRINT_SPEED)
 
     return {
-        "hotend_temp": hotend_temp,
-        "hotend_target": hotend_target,
+        "nozzle_temp": nozzle_temp,
         "bed_temp": bed_temp,
-        "bed_target": bed_target,
-        "hotend_delta": hotend_target - hotend_temp,
-        "bed_delta": bed_target - bed_temp,
-        "progress": progress,
+        "extrusion_rate": extrusion_rate,
+        "print_speed": print_speed,
         "print_time": print_time,
-        "time_left": time_left,
-        "printing": printing,
-        "paused": paused,
-        "operational": operational,
-        "error_flag": error_flag,
-        "d_hotend_temp": hotend_temp - prev_hotend,
-        "d_bed_temp": bed_temp - prev_bed,
-        "d_progress": progress - prev_progress,
     }
+
 
 # =========================
 # BUSINESS LOGIC
@@ -210,6 +214,7 @@ def derive_job_status(printer: dict, job: dict) -> str:
 
     return "idle"
 
+
 def sync_printer_status_from_data(supabase: SupabaseClient, printer: dict) -> None:
     text_state = (safe_get(printer, ["state", "text"], "unknown") or "unknown").lower()
     flags = safe_get(printer, ["state", "flags"], {}) or {}
@@ -225,8 +230,10 @@ def sync_printer_status_from_data(supabase: SupabaseClient, printer: dict) -> No
 
     supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": status})
 
+
 def mark_printer_offline(supabase: SupabaseClient) -> None:
     supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": "offline"})
+
 
 def insert_telemetry(supabase: SupabaseClient, printer: dict) -> None:
     row = {
@@ -243,6 +250,7 @@ def insert_telemetry(supabase: SupabaseClient, printer: dict) -> None:
     }
     supabase.insert("telemetry", row)
 
+
 def insert_ai_prediction(supabase: SupabaseClient, risk_score: float, label: str) -> None:
     row = {
         "printer_id": PRINTER_ID,
@@ -251,6 +259,7 @@ def insert_ai_prediction(supabase: SupabaseClient, risk_score: float, label: str
         "detected_at": utc_now_iso(),
     }
     supabase.insert("ai_predictions", row)
+
 
 def create_print_job(supabase: SupabaseClient, job: dict) -> str:
     row = {
@@ -268,6 +277,7 @@ def create_print_job(supabase: SupabaseClient, job: dict) -> str:
     if not created:
         raise RuntimeError("Création print_jobs échouée.")
     return created[0]["id"]
+
 
 def update_print_job(
     supabase: SupabaseClient,
@@ -297,6 +307,7 @@ def update_print_job(
 
     supabase.patch("print_jobs", f"id=eq.{job_id}", row)
 
+
 # =========================
 # MAIN LOOP
 # =========================
@@ -312,7 +323,6 @@ def main():
 
     state = load_state()
     active_job_id = state.get("active_job_id")
-    prev_features = state.get("prev_features")
     was_printing = bool(state.get("was_printing", False))
 
     logger.info("Monitoring démarré pour printer_id=%s", PRINTER_ID)
@@ -335,12 +345,10 @@ def main():
 
                 was_printing = False
                 active_job_id = None
-                state = {
+                save_state({
                     "active_job_id": active_job_id,
                     "was_printing": was_printing,
-                    "prev_features": prev_features,
-                }
-                save_state(state)
+                })
 
                 elapsed = time.time() - loop_start
                 time.sleep(max(1, POLL_INTERVAL - elapsed))
@@ -352,11 +360,11 @@ def main():
             # Télémétrie
             insert_telemetry(sb, printer)
 
-            '''    # IA
-            features = build_features(printer, job, prev_features)
-            risk_score, prediction_label = ai.predict(features)
+            # IA
+            ai_features = build_ai_features(printer, job)
+            risk_score, prediction_label = ai.predict(ai_features)
             insert_ai_prediction(sb, risk_score, prediction_label)
-            '''
+
             flags = safe_get(printer, ["state", "flags"], {}) or {}
             is_printing = bool(flags.get("printing", False))
             job_status = derive_job_status(printer, job)
@@ -369,6 +377,7 @@ def main():
             # Job en cours
             if active_job_id:
                 final = False
+
                 if was_printing and not is_printing:
                     final = True
                 elif job_status in ("failed", "cancelled", "completed"):
@@ -380,25 +389,17 @@ def main():
                     logger.info("print_job terminé: %s | status=%s", active_job_id, job_status)
                     active_job_id = None
 
-            prev_features = {
-                "hotend_temp": features["hotend_temp"],
-                "bed_temp": features["bed_temp"],
-                "progress": features["progress"],
-            }
             was_printing = is_printing
-
-            state = {
+            save_state({
                 "active_job_id": active_job_id,
                 "was_printing": was_printing,
-                "prev_features": prev_features,
-            }
-            save_state(state)
+            })
 
             logger.info(
-                "OK | hotend=%.1f | bed=%.1f | progress=%.2f | score=%.3f | label=%s",
-                features["hotend_temp"],
-                features["bed_temp"],
-                features["progress"],
+                "OK | nozzle_temp=%.1f | bed_temp=%.1f | print_time=%.1f | risk=%.3f | label=%s",
+                ai_features["nozzle_temp"],
+                ai_features["bed_temp"],
+                ai_features["print_time"],
                 risk_score,
                 prediction_label,
             )
@@ -416,6 +417,7 @@ def main():
 
         elapsed = time.time() - loop_start
         time.sleep(max(1, POLL_INTERVAL - elapsed))
+
 
 if __name__ == "__main__":
     main()
