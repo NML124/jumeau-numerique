@@ -1,0 +1,7 @@
+requests
+pandas
+numpy
+joblib
+python-dotenv
+scikit-learn
+scipy

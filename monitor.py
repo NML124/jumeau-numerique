@@ -57,7 +57,9 @@ def load_state() -> dict:
     return {}
 
 def save_state(state: dict) -> None:
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    directory = os.path.dirname(STATE_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
@@ -66,17 +68,26 @@ def save_state(state: dict) -> None:
 # =========================
 class OctoPrintClient:
     def __init__(self, base_url: str, api_key: str):
-        self.base_url = base_url
+        self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
         self.session.headers.update({"X-Api-Key": api_key})
 
-    def get_printer(self) -> dict:
+    def get_printer(self) -> Optional[dict]:
         r = self.session.get(f"{self.base_url}/api/printer", timeout=10)
+
+        # OctoPrint renvoie souvent 409 si imprimante non connectée / éteinte
+        if r.status_code == 409:
+            return None
+
         r.raise_for_status()
         return r.json()
 
-    def get_job(self) -> dict:
+    def get_job(self) -> Optional[dict]:
         r = self.session.get(f"{self.base_url}/api/job", timeout=10)
+
+        if r.status_code == 409:
+            return None
+
         r.raise_for_status()
         return r.json()
 
@@ -97,22 +108,17 @@ class SupabaseClient:
     def insert(self, table: str, row: dict) -> list:
         r = self.session.post(f"{self.base_url}/{table}", json=row, timeout=15)
         r.raise_for_status()
-        if r.text.strip():
-            return r.json()
-        return []
+        return r.json() if r.text.strip() else []
 
     def patch(self, table: str, filters: str, row: dict) -> list:
-        headers = {"Prefer": "return=representation"}
         r = self.session.patch(
             f"{self.base_url}/{table}?{filters}",
             json=row,
-            headers=headers,
+            headers={"Prefer": "return=representation"},
             timeout=15
         )
         r.raise_for_status()
-        if r.text.strip():
-            return r.json()
-        return []
+        return r.json() if r.text.strip() else []
 
 # =========================
 # IA
@@ -135,8 +141,7 @@ class InferenceEngine:
         if hasattr(self.model, "predict_proba"):
             risk_score = float(self.model.predict_proba(X)[0][1])
         else:
-            raw = self.model.predict(X)[0]
-            risk_score = float(raw)
+            risk_score = float(self.model.predict(X)[0])
 
         label = "anomaly_risk" if risk_score >= ALERT_THRESHOLD else "normal"
         return risk_score, label
@@ -205,7 +210,25 @@ def derive_job_status(printer: dict, job: dict) -> str:
 
     return "idle"
 
-def upsert_telemetry(supabase: SupabaseClient, printer: dict) -> None:
+def sync_printer_status_from_data(supabase: SupabaseClient, printer: dict) -> None:
+    text_state = (safe_get(printer, ["state", "text"], "unknown") or "unknown").lower()
+    flags = safe_get(printer, ["state", "flags"], {}) or {}
+
+    if flags.get("printing"):
+        status = "printing"
+    elif flags.get("error") or "error" in text_state:
+        status = "error"
+    elif flags.get("operational") or flags.get("ready") or "operational" in text_state or "ready" in text_state:
+        status = "idle"
+    else:
+        status = "offline"
+
+    supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": status})
+
+def mark_printer_offline(supabase: SupabaseClient) -> None:
+    supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": "offline"})
+
+def insert_telemetry(supabase: SupabaseClient, printer: dict) -> None:
     row = {
         "printer_id": PRINTER_ID,
         "hotend_temp": float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0),
@@ -246,8 +269,15 @@ def create_print_job(supabase: SupabaseClient, job: dict) -> str:
         raise RuntimeError("Création print_jobs échouée.")
     return created[0]["id"]
 
-def update_print_job(supabase: SupabaseClient, job_id: str, printer: dict, job: dict, final: bool = False) -> None:
+def update_print_job(
+    supabase: SupabaseClient,
+    job_id: str,
+    printer: dict,
+    job: dict,
+    final: bool = False
+) -> None:
     status = derive_job_status(printer, job)
+
     row = {
         "file_name": safe_get(job, ["job", "file", "name"], None),
         "print_progress": float(safe_get(job, ["progress", "completion"], 0.0) or 0.0),
@@ -265,24 +295,7 @@ def update_print_job(supabase: SupabaseClient, job_id: str, printer: dict, job: 
     if final:
         row["end_time"] = utc_now_iso()
 
-    filters = f"id=eq.{job_id}"
-    supabase.patch("print_jobs", filters, row)
-
-def sync_printer_status(supabase: SupabaseClient, printer: dict) -> None:
-    text_state = (safe_get(printer, ["state", "text"], "unknown") or "unknown").lower()
-
-    if "print" in text_state:
-        status = "printing"
-    elif "pause" in text_state:
-        status = "paused"
-    elif "error" in text_state:
-        status = "error"
-    elif "operational" in text_state or "ready" in text_state:
-        status = "idle"
-    else:
-        status = "offline"
-
-    supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": status})
+    supabase.patch("print_jobs", f"id=eq.{job_id}", row)
 
 # =========================
 # MAIN LOOP
@@ -311,23 +324,49 @@ def main():
             printer = octo.get_printer()
             job = octo.get_job()
 
-            sync_printer_status(sb, printer)
-            upsert_telemetry(sb, printer)
+            # Si OctoPrint renvoie 409 -> imprimante OFFLINE
+            if printer is None or job is None:
+                logger.warning("OctoPrint non disponible (409). Printer = OFFLINE")
 
+                try:
+                    mark_printer_offline(sb)
+                except Exception as e:
+                    logger.warning("Impossible de mettre printers.status à offline: %s", e)
+
+                was_printing = False
+                active_job_id = None
+                state = {
+                    "active_job_id": active_job_id,
+                    "was_printing": was_printing,
+                    "prev_features": prev_features,
+                }
+                save_state(state)
+
+                elapsed = time.time() - loop_start
+                time.sleep(max(1, POLL_INTERVAL - elapsed))
+                continue
+
+            # Statut machine
+            sync_printer_status_from_data(sb, printer)
+
+            # Télémétrie
+            insert_telemetry(sb, printer)
+
+            '''    # IA
             features = build_features(printer, job, prev_features)
             risk_score, prediction_label = ai.predict(features)
             insert_ai_prediction(sb, risk_score, prediction_label)
-
+            '''
             flags = safe_get(printer, ["state", "flags"], {}) or {}
             is_printing = bool(flags.get("printing", False))
             job_status = derive_job_status(printer, job)
 
-            # Démarrage d'un nouveau job
+            # Nouveau job
             if is_printing and not was_printing:
                 active_job_id = create_print_job(sb, job)
                 logger.info("Nouveau print_job créé: %s", active_job_id)
 
-            # Mise à jour du job en cours
+            # Job en cours
             if active_job_id:
                 final = False
                 if was_printing and not is_printing:
@@ -356,13 +395,21 @@ def main():
             save_state(state)
 
             logger.info(
-                "OK | temp_hotend=%.1f | temp_bed=%.1f | progress=%.2f | score=%.3f | label=%s",
+                "OK | hotend=%.1f | bed=%.1f | progress=%.2f | score=%.3f | label=%s",
                 features["hotend_temp"],
                 features["bed_temp"],
                 features["progress"],
                 risk_score,
                 prediction_label,
             )
+
+        except requests.exceptions.RequestException as e:
+            logger.warning("Erreur réseau / OctoPrint / Supabase : %s", e)
+
+            try:
+                mark_printer_offline(sb)
+            except Exception as patch_error:
+                logger.warning("Impossible de mettre printers.status à offline: %s", patch_error)
 
         except Exception as e:
             logger.exception("Erreur dans la boucle: %s", e)
