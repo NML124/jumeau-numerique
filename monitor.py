@@ -1,317 +1,121 @@
-import json
+import asyncio
 import logging
-import os
 import time
-from datetime import datetime, timezone
-from typing import Optional
 
-import joblib
-import pandas as pd
 import requests
-from dotenv import load_dotenv
+from supabase import acreate_client
 
-load_dotenv()
-
-# =========================
-# CONFIG
-# =========================
-OCTOPRINT_URL = os.getenv("OCTOPRINT_URL", "http://127.0.0.1").rstrip("/")
-OCTOPRINT_API_KEY = os.getenv("OCTOPRINT_API_KEY")
-
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-
-PRINTER_ID = os.getenv("PRINTER_ID", "82ce65ab-2523-46a7-b44b-220b1fd69481")
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "30"))
-MODEL_PATH = os.getenv("MODEL_PATH", "./model.joblib")
-ALERT_THRESHOLD = float(os.getenv("ALERT_THRESHOLD", "0.80"))
-STATE_FILE = os.getenv("STATE_FILE", "./runtime_state.json")
-
-# Valeurs par défaut pour les features non exposées par OctoPrint standard
-DEFAULT_EXTRUSION_RATE = float(os.getenv("DEFAULT_EXTRUSION_RATE", "100.0"))
-DEFAULT_PRINT_SPEED = float(os.getenv("DEFAULT_PRINT_SPEED", "100.0"))
+from ai_engine import InferenceEngine, build_ai_features
+from business import (
+    create_print_job,
+    derive_job_status,
+    insert_ai_prediction,
+    insert_telemetry,
+    mark_printer_offline,
+    sync_printer_status_from_data,
+    update_print_job,
+)
+from clients import OctoPrintClient, OctoPrintPositionTracker, SupabaseClient
+from config import OCTOPRINT_API_KEY, OCTOPRINT_PASS, OCTOPRINT_URL, OCTOPRINT_USER, POLL_INTERVAL, PRINTER_ID, SUPABASE_KEY, SUPABASE_URL
+from state import load_state, save_state
+from utils import safe_get
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
 logger = logging.getLogger("prusa-monitor")
 
 
-# =========================
-# HELPERS
-# =========================
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _normalize_command_value(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
 
 
-def safe_get(d, path, default=None):
-    cur = d
-    for key in path:
-        if not isinstance(cur, dict) or key not in cur:
-            return default
-        cur = cur[key]
-    return cur
-
-
-def load_state() -> dict:
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            logger.warning("Impossible de lire STATE_FILE, nouvel état créé.")
-    return {}
-
-
-def save_state(state: dict) -> None:
-    directory = os.path.dirname(STATE_FILE)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-
-
-# =========================
-# OCTOPRINT CLIENT
-# =========================
-class OctoPrintClient:
-    def __init__(self, base_url: str, api_key: str):
-        self.base_url = base_url.rstrip("/")
-        self.session = requests.Session()
-        self.session.headers.update({"X-Api-Key": api_key})
-
-    def get_printer(self) -> Optional[dict]:
-        r = self.session.get(f"{self.base_url}/api/printer", timeout=10)
-
-        # 409 = imprimante déconnectée / éteinte / non prête
-        if r.status_code == 409:
-            return None
-
-        r.raise_for_status()
-        return r.json()
-
-    def get_job(self) -> Optional[dict]:
-        r = self.session.get(f"{self.base_url}/api/job", timeout=10)
-
-        if r.status_code == 409:
-            return None
-
-        r.raise_for_status()
-        return r.json()
-
-
-# =========================
-# SUPABASE REST CLIENT
-# =========================
-class SupabaseClient:
-    def __init__(self, url: str, key: str):
-        self.base_url = f"{url}/rest/v1"
-        self.session = requests.Session()
-        self.session.headers.update({
-            "apikey": key,
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Prefer": "return=representation"
-        })
-
-    def insert(self, table: str, row: dict) -> list:
-        r = self.session.post(f"{self.base_url}/{table}", json=row, timeout=15)
-        r.raise_for_status()
-        return r.json() if r.text.strip() else []
-
-    def patch(self, table: str, filters: str, row: dict) -> list:
-        r = self.session.patch(
-            f"{self.base_url}/{table}?{filters}",
-            json=row,
-            headers={"Prefer": "return=representation"},
-            timeout=15
-        )
-        r.raise_for_status()
-        return r.json() if r.text.strip() else []
-
-
-# =========================
-# IA
-# =========================
-class InferenceEngine:
-    MODEL_FEATURES = [
-        "nozzle_temp",
-        "bed_temp",
-        "extrusion_rate",
-        "print_speed",
-        "print_time",
-    ]
-
-    def __init__(self, model_path: str):
-        self.model = None
-        if os.path.exists(model_path):
-            self.model = joblib.load(model_path)
-            logger.info("Modèle chargé : %s", model_path)
-        else:
-            logger.warning("Aucun modèle trouvé à %s. Score IA désactivé.", model_path)
-
-    def predict(self, features: dict) -> tuple[float, str]:
-        if self.model is None:
-            return 0.0, "model_unavailable"
-
-        X = pd.DataFrame(
-            [[features[col] for col in self.MODEL_FEATURES]],
-            columns=self.MODEL_FEATURES
-        )
-
-        if hasattr(self.model, "predict_proba"):
-            risk_score = float(self.model.predict_proba(X)[0][1])
-        else:
-            raw_pred = self.model.predict(X)[0]
-            risk_score = float(raw_pred)
-
-        label = "anomaly_risk" if risk_score >= ALERT_THRESHOLD else "normal"
-        return risk_score, label
-
-
-# =========================
-# FEATURE ENGINEERING
-# =========================
-def build_ai_features(printer: dict, job: dict) -> dict:
-    nozzle_temp = float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0)
-    bed_temp = float(safe_get(printer, ["temperature", "bed", "actual"], 0.0) or 0.0)
-    print_time = float(safe_get(job, ["progress", "printTime"], 0.0) or 0.0)
-
-    # OctoPrint standard n'expose pas toujours ces données.
-    # On utilise des valeurs par défaut configurables dans le .env.
-    extrusion_rate = float(safe_get(job, ["extrusion_rate"], DEFAULT_EXTRUSION_RATE) or DEFAULT_EXTRUSION_RATE)
-    print_speed = float(safe_get(job, ["print_speed"], DEFAULT_PRINT_SPEED) or DEFAULT_PRINT_SPEED)
-
+def _extract_command_state(command_row: dict) -> dict[str, int | None]:
     return {
-        "nozzle_temp": nozzle_temp,
-        "bed_temp": bed_temp,
-        "extrusion_rate": extrusion_rate,
-        "print_speed": print_speed,
-        "print_time": print_time,
+        "x": _normalize_command_value(safe_get(command_row, ["x"], None)),
+        "y": _normalize_command_value(safe_get(command_row, ["y"], None)),
+        "z": _normalize_command_value(safe_get(command_row, ["z"], None)),
+        "fan_speed": _normalize_command_value(safe_get(command_row, ["fan_speed"], None)),
     }
 
 
-# =========================
-# BUSINESS LOGIC
-# =========================
-def derive_job_status(printer: dict, job: dict) -> str:
-    flags = safe_get(printer, ["state", "flags"], {}) or {}
-    text_state = (safe_get(printer, ["state", "text"], "") or "").lower()
+async def _handle_realtime_command(payload: dict, octo: OctoPrintClient, printing_state: dict[str, bool]) -> None:
+    record = safe_get(payload, ["data", "record"]) or {}
+    if not isinstance(record, dict):
+        return
 
-    if flags.get("printing"):
-        return "printing"
-    if flags.get("paused"):
-        return "paused"
-    if flags.get("error") or "error" in text_state:
-        return "failed"
-    if "cancel" in text_state:
-        return "cancelled"
+    if printing_state.get("is_printing", False):
+        logger.info("Impression en cours, commande Supabase ignorée")
+        return
 
-    completion = safe_get(job, ["progress", "completion"], None)
-    if completion is not None and float(completion) >= 100.0:
-        return "completed"
+    current_command = _extract_command_state(record)
+    jog_args = {
+        axis: current_command[axis]
+        for axis in ("x", "y", "z")
+        if current_command[axis] is not None
+    }
 
-    return "idle"
+    if jog_args:
+        octo.jog_printhead(**jog_args)
 
+    if current_command["fan_speed"] is not None:
+        octo.set_fan_speed(current_command["fan_speed"])
 
-def sync_printer_status_from_data(supabase: SupabaseClient, printer: dict) -> None:
-    text_state = (safe_get(printer, ["state", "text"], "unknown") or "unknown").lower()
-    flags = safe_get(printer, ["state", "flags"], {}) or {}
-
-    if flags.get("printing"):
-        status = "printing"
-    elif flags.get("error") or "error" in text_state:
-        status = "error"
-    elif flags.get("operational") or flags.get("ready") or "operational" in text_state or "ready" in text_state:
-        status = "idle"
+    if jog_args or current_command["fan_speed"] is not None:
+        logger.info(
+            "Commande OctoPrint appliquée depuis Supabase realtime | x=%s | y=%s | z=%s | fan_speed=%s",
+            current_command["x"],
+            current_command["y"],
+            current_command["z"],
+            current_command["fan_speed"],
+        )
     else:
-        status = "offline"
-
-    supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": status})
+        logger.info("Commande Supabase reçue sans axe ni fan_speed applicables : %s", record)
 
 
-def mark_printer_offline(supabase: SupabaseClient) -> None:
-    supabase.patch("printers", f"id=eq.{PRINTER_ID}", {"status": "offline"})
-
-
-def insert_telemetry(supabase: SupabaseClient, printer: dict) -> None:
-    row = {
-        "printer_id": PRINTER_ID,
-        "hotend_temp": float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0),
-        "hotend_target": float(safe_get(printer, ["temperature", "tool0", "target"], 0.0) or 0.0),
-        "bed_temp": float(safe_get(printer, ["temperature", "bed", "actual"], 0.0) or 0.0),
-        "bed_target": float(safe_get(printer, ["temperature", "bed", "target"], 0.0) or 0.0),
-        "fan_speed": None,
-        "x_pos": None,
-        "y_pos": None,
-        "z_pos": None,
-        "timestamp": utc_now_iso(),
-    }
-    supabase.insert("telemetry", row)
-
-
-def insert_ai_prediction(supabase: SupabaseClient, risk_score: float, label: str) -> None:
-    row = {
-        "printer_id": PRINTER_ID,
-        "risk_score": float(risk_score),
-        "prediction_label": label,
-        "detected_at": utc_now_iso(),
-    }
-    supabase.insert("ai_predictions", row)
-
-
-def create_print_job(supabase: SupabaseClient, job: dict) -> str:
-    row = {
-        "printer_id": PRINTER_ID,
-        "file_name": safe_get(job, ["job", "file", "name"], None),
-        "start_time": utc_now_iso(),
-        "end_time": None,
-        "filament_used": None,
-        "status": "printing",
-        "error_reason": None,
-        "print_progress": float(safe_get(job, ["progress", "completion"], 0.0) or 0.0),
-        "estimated_time_remaining": int(safe_get(job, ["progress", "printTimeLeft"], 0) or 0),
-    }
-    created = supabase.insert("print_jobs", row)
-    if not created:
-        raise RuntimeError("Création print_jobs échouée.")
-    return created[0]["id"]
-
-
-def update_print_job(
-    supabase: SupabaseClient,
-    job_id: str,
-    printer: dict,
-    job: dict,
-    final: bool = False
+async def _start_realtime_command_listener(
+    supabase_url: str,
+    supabase_key: str,
+    octo: OctoPrintClient,
+    printing_state: dict[str, bool],
 ) -> None:
-    status = derive_job_status(printer, job)
+    while True:
+        try:
+            supabase = await acreate_client(supabase_url, supabase_key)
+            channel = supabase.channel("command_listener")
 
-    row = {
-        "file_name": safe_get(job, ["job", "file", "name"], None),
-        "print_progress": float(safe_get(job, ["progress", "completion"], 0.0) or 0.0),
-        "estimated_time_remaining": int(safe_get(job, ["progress", "printTimeLeft"], 0) or 0),
-        "status": status,
-    }
+            def on_subscribe(status, error):
+                logger.info("Supabase realtime channel status: %s", status)
+                if error:
+                    logger.warning("Erreur subscription Supabase realtime: %s", error)
 
-    filament = safe_get(job, ["job", "filament", "tool0", "length"], None)
-    if filament is not None:
-        row["filament_used"] = float(filament)
+            def on_command_change(payload):
+                asyncio.create_task(_handle_realtime_command(payload, octo, printing_state))
 
-    if status == "failed":
-        row["error_reason"] = safe_get(printer, ["state", "text"], "unknown_error")
+            await channel.on_postgres_changes(
+                "*",
+                on_command_change,
+                table="command",
+                schema="public",
+                filter=f"printer_id=eq.{PRINTER_ID}",
+            ).subscribe(on_subscribe)
 
-    if final:
-        row["end_time"] = utc_now_iso()
+            logger.info("Listener Supabase realtime des commandes démarré")
+            await asyncio.Event().wait()
 
-    supabase.patch("print_jobs", f"id=eq.{job_id}", row)
+        except Exception as error:
+            logger.exception("Impossible d'initialiser le listener realtime Supabase: %s", error)
+            await asyncio.sleep(10)
 
 
-# =========================
-# MAIN LOOP
-# =========================
-def main():
+async def main() -> None:
     if not OCTOPRINT_API_KEY:
         raise ValueError("OCTOPRINT_API_KEY manquant")
     if not SUPABASE_URL or not SUPABASE_KEY:
@@ -319,13 +123,21 @@ def main():
 
     octo = OctoPrintClient(OCTOPRINT_URL, OCTOPRINT_API_KEY)
     sb = SupabaseClient(SUPABASE_URL, SUPABASE_KEY)
-    ai = InferenceEngine(MODEL_PATH)
+    ai = InferenceEngine()
 
     state = load_state()
     active_job_id = state.get("active_job_id")
     was_printing = bool(state.get("was_printing", False))
+    printing_state: dict[str, bool] = {"is_printing": False}
 
-    logger.info("Monitoring démarré pour printer_id=%s", PRINTER_ID)
+    position_tracker = OctoPrintPositionTracker(OCTOPRINT_URL, OCTOPRINT_API_KEY, printing_state)
+
+    asyncio.create_task(
+        _start_realtime_command_listener(SUPABASE_URL, SUPABASE_KEY, octo, printing_state)
+    )
+    asyncio.create_task(position_tracker.run(OCTOPRINT_USER, OCTOPRINT_PASS))
+
+    logger.info("Monitoring démarré")
 
     while True:
         loop_start = time.time()
@@ -334,66 +146,54 @@ def main():
             printer = octo.get_printer()
             job = octo.get_job()
 
-            # Si OctoPrint renvoie 409 -> imprimante OFFLINE
             if printer is None or job is None:
                 logger.warning("OctoPrint non disponible (409). Printer = OFFLINE")
-
                 try:
                     mark_printer_offline(sb)
-                except Exception as e:
-                    logger.warning("Impossible de mettre printers.status à offline: %s", e)
+                except Exception as error:
+                    logger.warning("Impossible de mettre printers.status à offline: %s", error)
 
                 was_printing = False
                 active_job_id = None
-                save_state({
-                    "active_job_id": active_job_id,
-                    "was_printing": was_printing,
-                })
+                state["active_job_id"] = active_job_id
+                state["was_printing"] = was_printing
+                save_state(state)
 
                 elapsed = time.time() - loop_start
-                time.sleep(max(1, POLL_INTERVAL - elapsed))
+                await asyncio.sleep(max(1, POLL_INTERVAL - elapsed))
                 continue
 
-            # Statut machine
+            flags = safe_get(printer, ["state", "flags"], {}) or {}
+            is_printing = bool(flags.get("printing", False))
+            printing_state["is_printing"] = is_printing
+
             sync_printer_status_from_data(sb, printer)
+            insert_telemetry(sb, printer, position_tracker.position)
 
-            # Télémétrie
-            insert_telemetry(sb, printer)
-
-            # IA
             ai_features = build_ai_features(printer, job)
             risk_score, prediction_label = ai.predict(ai_features)
             insert_ai_prediction(sb, risk_score, prediction_label)
 
-            flags = safe_get(printer, ["state", "flags"], {}) or {}
-            is_printing = bool(flags.get("printing", False))
             job_status = derive_job_status(printer, job)
 
-            # Nouveau job
             if is_printing and not was_printing:
                 active_job_id = create_print_job(sb, job)
                 logger.info("Nouveau print_job créé: %s", active_job_id)
 
-            # Job en cours
             if active_job_id:
-                final = False
-
-                if was_printing and not is_printing:
-                    final = True
-                elif job_status in ("failed", "cancelled", "completed"):
+                final = was_printing and not is_printing
+                if job_status in ("failed", "cancelled", "completed"):
                     final = True
 
                 update_print_job(sb, active_job_id, printer, job, final=final)
-
                 if final:
                     logger.info("print_job terminé: %s | status=%s", active_job_id, job_status)
                     active_job_id = None
 
             was_printing = is_printing
-            save_state({
-                "active_job_id": active_job_id,
-                "was_printing": was_printing,
-            })
+            state["active_job_id"] = active_job_id
+            state["was_printing"] = was_printing
+            save_state(state)
 
             logger.info(
                 "OK | nozzle_temp=%.1f | bed_temp=%.1f | print_time=%.1f | risk=%.3f | label=%s",
@@ -404,20 +204,19 @@ def main():
                 prediction_label,
             )
 
-        except requests.exceptions.RequestException as e:
-            logger.warning("Erreur réseau / OctoPrint / Supabase : %s", e)
-
+        except requests.exceptions.RequestException as error:
+            logger.warning("Erreur réseau / OctoPrint / Supabase : %s", error)
             try:
                 mark_printer_offline(sb)
             except Exception as patch_error:
                 logger.warning("Impossible de mettre printers.status à offline: %s", patch_error)
 
-        except Exception as e:
-            logger.exception("Erreur dans la boucle: %s", e)
+        except Exception as error:
+            logger.exception("Erreur dans la boucle: %s", error)
 
         elapsed = time.time() - loop_start
-        time.sleep(max(1, POLL_INTERVAL - elapsed))
+        await asyncio.sleep(max(1, POLL_INTERVAL - elapsed))
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
