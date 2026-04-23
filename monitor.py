@@ -46,10 +46,30 @@ def _extract_command_state(command_row: dict) -> dict[str, int | None]:
     }
 
 
-async def _handle_realtime_command(payload: dict, octo: OctoPrintClient, printing_state: dict[str, bool]) -> None:
+async def _handle_realtime_command(payload: dict, octo: OctoPrintClient, sb: SupabaseClient, printing_state: dict[str, bool]) -> None:
     record = safe_get(payload, ["data", "record"]) or {}
     if not isinstance(record, dict):
         return
+
+    print_file_url = record.get("print_file_url")
+    if print_file_url:
+        record_id = record.get("id")
+        try:
+            logger.info("Téléchargement du fichier gcode : %s", print_file_url)
+            dl_response = requests.get(print_file_url, timeout=120)
+            dl_response.raise_for_status()
+            filename = print_file_url.rstrip("/").split("/")[-1] or "upload.gcode"
+            logger.info("Upload vers OctoPrint : %s", filename)
+            result = octo.upload_file(dl_response.content, filename)
+            logger.info(
+                "Fichier uploadé vers OctoPrint : %s",
+                safe_get(result, ["files", "local", "path"], "?"),
+            )
+            if record_id:
+                sb.patch("command", f"id=eq.{record_id}", {"print_file_url": None})
+                logger.info("print_file_url vidé pour la commande id=%s", record_id)
+        except Exception as error:
+            logger.exception("Erreur lors du téléchargement/upload du fichier gcode : %s", error)
 
     if printing_state.get("is_printing", False):
         logger.info("Impression en cours, commande Supabase ignorée")
@@ -84,6 +104,7 @@ async def _start_realtime_command_listener(
     supabase_url: str,
     supabase_key: str,
     octo: OctoPrintClient,
+    sb: SupabaseClient,
     printing_state: dict[str, bool],
 ) -> None:
     while True:
@@ -97,7 +118,7 @@ async def _start_realtime_command_listener(
                     logger.warning("Erreur subscription Supabase realtime: %s", error)
 
             def on_command_change(payload):
-                asyncio.create_task(_handle_realtime_command(payload, octo, printing_state))
+                asyncio.create_task(_handle_realtime_command(payload, octo, sb, printing_state))
 
             await channel.on_postgres_changes(
                 "*",
@@ -133,7 +154,7 @@ async def main() -> None:
     position_tracker = OctoPrintPositionTracker(OCTOPRINT_URL, OCTOPRINT_API_KEY, printing_state)
 
     asyncio.create_task(
-        _start_realtime_command_listener(SUPABASE_URL, SUPABASE_KEY, octo, printing_state)
+        _start_realtime_command_listener(SUPABASE_URL, SUPABASE_KEY, octo, sb, printing_state)
     )
     asyncio.create_task(position_tracker.run(OCTOPRINT_USER, OCTOPRINT_PASS))
 

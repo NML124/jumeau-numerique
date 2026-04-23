@@ -64,6 +64,12 @@ class OctoPrintClient:
         response = self.session.post(f"{self.base_url}/api/printer/command", json=payload, timeout=10)
         response.raise_for_status()
 
+    def upload_file(self, file_content: bytes, filename: str) -> dict:
+        files = {"file": (filename, file_content, "application/octet-stream")}
+        response = self.session.post(f"{self.base_url}/api/files/local", files=files, timeout=120)
+        response.raise_for_status()
+        return response.json()
+
 
 class OctoPrintPositionTracker:
     """Tracks printer head position by sending M114 every 5 s and listening
