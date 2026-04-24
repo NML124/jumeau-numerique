@@ -1,0 +1,3 @@
+([('monitor',
+   '/Users/nml124/ulc/jumeau numerique/code/dist/monitor',
+   'EXECUTABLE')],)
