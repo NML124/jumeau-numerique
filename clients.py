@@ -185,7 +185,7 @@ class OctoPrintPositionTracker:
 
             except Exception as error:
                 self._logger.exception("Erreur WebSocket position tracker : %s", error)
-                await asyncio.sleep(10)
+                await asyncio.sleep(5)
 
 
 class SupabaseClient:

@@ -112,7 +112,7 @@ async def _start_realtime_command_listener(
 
         except Exception as error:
             logger.exception("Impossible d'initialiser le listener realtime Supabase: %s", error)
-            await asyncio.sleep(10)
+            await asyncio.sleep(5)
 
 
 async def main() -> None:

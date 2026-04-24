@@ -49,9 +49,9 @@ def insert_telemetry(supabase: SupabaseClient, printer: dict, position: Optional
     pos = position or {}
     row = {
         "printer_id": PRINTER_ID,
-        "hotend_temp": float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0),
+        "hotend_temp":float(safe_get(printer, ["temperature", "bed", "actual"], 0.0) or 0.0) ,
         "hotend_target": float(safe_get(printer, ["temperature", "tool0", "target"], 0.0) or 0.0),
-        "bed_temp": float(safe_get(printer, ["temperature", "bed", "actual"], 0.0) or 0.0),
+        "bed_temp":float(safe_get(printer, ["temperature", "tool0", "actual"], 0.0) or 0.0) ,
         "bed_target": float(safe_get(printer, ["temperature", "bed", "target"], 0.0) or 0.0),
         "fan_speed": None,
         "x_pos": float(pos["x"]) if pos.get("x") is not None else None,
